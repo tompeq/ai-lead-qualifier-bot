@@ -1,0 +1,183 @@
+{
+  "id": "aiLeadQualification",
+  "name": "AI Lead Qualification",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "new-lead",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -720,
+        0
+      ],
+      "id": "c69662f5-f2ea-41d8-84b8-37370ee04cff",
+      "name": "Receive Lead",
+      "webhookId": "60576bb2-9be7-4b26-9d55-f26db859ab89"
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = $input.first().json;\nconst lead = input.body ?? input;\nconst required = ['id', 'name', 'phone', 'request', 'telegram_user_id'];\nconst missing = required.filter((field) => lead[field] === undefined || String(lead[field]).trim() === '');\n\nif (missing.length > 0) {\n  throw new Error(`Missing required fields: ${missing.join(', ')}`);\n}\n\nif (!/^\\+7\\d{10}$/.test(String(lead.phone))) {\n  throw new Error('Phone must have format +7XXXXXXXXXX');\n}\n\nreturn [{\n  json: {\n    lead: {\n      id: String(lead.id),\n      created_at: String(lead.created_at ?? new Date().toISOString()),\n      telegram_user_id: Number(lead.telegram_user_id),\n      telegram_username: lead.telegram_username ? String(lead.telegram_username) : null,\n      name: String(lead.name).trim().slice(0, 80),\n      phone: String(lead.phone),\n      request: String(lead.request).trim().slice(0, 1000),\n    },\n  },\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -480,
+        0
+      ],
+      "id": "80c1db85-7ac7-4792-941b-33493a2abec1",
+      "name": "Validate Lead"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OLLAMA_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  model: $env.OLLAMA_MODEL,\n  stream: false,\n  format: 'json',\n  messages: [\n    {\n      role: 'system',\n      content: 'Ты квалифицируешь обращения клиентов девелопера недвижимости. Верни только JSON с полями category (purchase, mortgage, consultation или other), priority (целое число 1-5), summary (краткое содержание на русском). Не добавляй факты, которых нет в обращении.'\n    },\n    {\n      role: 'user',\n      content: $json.lead.request\n    }\n  ]\n} }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -240,
+        0
+      ],
+      "id": "ad3af452-dfc1-44d9-876f-383f36aba65e",
+      "name": "Ask Ollama",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const lead = $('Validate Lead').first().json.lead;\nconst allowed = new Set(['purchase', 'mortgage', 'consultation', 'other']);\n\nfunction ruleFallback(text) {\n  const value = text.toLowerCase();\n  let category = 'other';\n  if (/(ипотек|рассроч|кредит)/.test(value)) category = 'mortgage';\n  else if (/(купить|квартир|новострой|дом|стоимость)/.test(value)) category = 'purchase';\n  else if (/(консультац|вопрос|узнать|расскаж)/.test(value)) category = 'consultation';\n\n  let priority = 3;\n  if (/(срочно|сегодня|готов купить)/.test(value)) priority = 5;\n  else if (/\\d/.test(value)) priority = 4;\n\n  const normalized = text.replace(/\\s+/g, ' ').trim();\n  const summary = normalized.length > 160 ? `${normalized.slice(0, 157)}...` : normalized;\n  return { category, priority, summary, source: 'rules' };\n}\n\nlet qualification;\ntry {\n  const content = $json.message?.content;\n  const parsed = JSON.parse(content);\n  const category = String(parsed.category);\n  const priority = Number(parsed.priority);\n  const summary = String(parsed.summary ?? '').trim();\n\n  if (!allowed.has(category)) throw new Error('Unknown category');\n  if (!Number.isInteger(priority) || priority < 1 || priority > 5) throw new Error('Invalid priority');\n  if (!summary) throw new Error('Empty summary');\n\n  qualification = {\n    category,\n    priority,\n    summary: summary.slice(0, 160),\n    source: 'ollama',\n  };\n} catch (error) {\n  qualification = ruleFallback(lead.request);\n}\n\nreturn [{ json: { ...lead, qualification } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "id": "19f0c2c1-91b8-4c33-a402-e00475a98118",
+      "name": "Build Qualified Lead"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CRM_API_URL }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Idempotency-Key",
+              "value": "={{ $json.id }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json }}",
+        "options": {
+          "timeout": 8000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        240,
+        0
+      ],
+      "id": "fa219b22-af0c-4c97-b3e7-d1f82e643be0",
+      "name": "Save To Mock CRM"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ {\n  ok: true,\n  lead_id: $('Build Qualified Lead').first().json.id,\n  qualification: $('Build Qualified Lead').first().json.qualification,\n  crm: $json\n} }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        480,
+        0
+      ],
+      "id": "4be3b107-6c4a-41a6-a6cb-1f86167ca1b7",
+      "name": "Return Result"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Receive Lead": {
+      "main": [
+        [
+          {
+            "node": "Validate Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Lead": {
+      "main": [
+        [
+          {
+            "node": "Ask Ollama",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask Ollama": {
+      "main": [
+        [
+          {
+            "node": "Build Qualified Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Qualified Lead": {
+      "main": [
+        [
+          {
+            "node": "Save To Mock CRM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save To Mock CRM": {
+      "main": [
+        [
+          {
+            "node": "Return Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "3db36dbf-6d24-4bfd-99eb-a53a3a8e0ae4",
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}
